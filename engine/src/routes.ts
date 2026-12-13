@@ -13,6 +13,9 @@ export type RouteListener = (path: string) => void;
 const listeners = new Set<RouteListener>();
 let installed = false;
 let lastPath = '';
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+let origPush: History['pushState'] | null = null;
+let origReplace: History['replaceState'] | null = null;
 
 function currentPath(): string {
   return location.pathname + location.search;
@@ -31,6 +34,30 @@ function emit(): void {
   }
 }
 
+function startPolling(): void {
+  if (pollTimer !== null || (typeof document !== 'undefined' && document.hidden)) return;
+  // Belt and braces: some frameworks mutate history via internal paths we
+  // haven't patched. A cheap poll catches those without a MutationObserver,
+  // paused while backgrounded to save battery.
+  pollTimer = setInterval(emit, 400);
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function onVisibilityChange(): void {
+  if (typeof document !== 'undefined' && document.hidden) {
+    stopPolling();
+  } else if (installed) {
+    emit();
+    startPolling();
+  }
+}
+
 export function onRouteChange(fn: RouteListener): () => void {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -41,27 +68,48 @@ export function installRouteHooks(): void {
   installed = true;
   lastPath = currentPath();
 
-  const origPush = history.pushState;
-  const origReplace = history.replaceState;
+  origPush = history.pushState;
+  origReplace = history.replaceState;
 
   history.pushState = function (this: History, ...args: Parameters<History['pushState']>) {
-    const r = origPush.apply(this, args);
+    const r = origPush!.apply(this, args);
     emit();
     return r;
   };
 
   history.replaceState = function (this: History, ...args: Parameters<History['replaceState']>) {
-    const r = origReplace.apply(this, args);
+    const r = origReplace!.apply(this, args);
     emit();
     return r;
   };
 
   addEventListener('popstate', emit);
   addEventListener('hashchange', emit);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
 
-  // Belt and braces: some frameworks mutate history via internal paths we
-  // haven't patched. A cheap poll catches those without a MutationObserver.
-  setInterval(emit, 400);
+  startPolling();
+}
+
+export function uninstallRouteHooks(): void {
+  if (!installed) return;
+  installed = false;
+  stopPolling();
+  if (origPush) {
+    history.pushState = origPush;
+    origPush = null;
+  }
+  if (origReplace) {
+    history.replaceState = origReplace;
+    origReplace = null;
+  }
+  removeEventListener('popstate', emit);
+  removeEventListener('hashchange', emit);
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+  }
+  listeners.clear();
 }
 
 /** Compile a bundle's string patterns once. */

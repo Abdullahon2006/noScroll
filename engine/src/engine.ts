@@ -16,7 +16,14 @@ import { extendAuthAllowList, isAuthSurface, resetAuthAllowList } from './authgu
 import { configureBridge, send } from './bridge.js';
 import { clearSweeps, registerSweep, startObserver, stopObserver, sweepNow } from './observer.js';
 import { configureProbe, flush, record } from './probe.js';
-import { compile, installRouteHooks, matchesAny, onRouteChange, rewrite } from './routes.js';
+import {
+  compile,
+  installRouteHooks,
+  matchesAny,
+  onRouteChange,
+  rewrite,
+  uninstallRouteHooks,
+} from './routes.js';
 import { disableIsolation, enableIsolation } from './gestures.js';
 import type {
   DomRemoveSurface,
@@ -27,6 +34,7 @@ import type {
   RouteRewriteSurface,
   RuleBundle,
   Service,
+  Settings,
   StyleSurface,
   Surface,
 } from './types.js';
@@ -35,10 +43,84 @@ export const ENGINE_VERSION = 1;
 
 const STYLE_ID = 'noscroll-css';
 
+interface CompiledDomRule {
+  id: string;
+  rule: DomRemoveSurface;
+  onlyOnRoutes: RegExp[] | null;
+}
+
+interface CompiledBlockRule {
+  rule: RouteBlockSurface;
+  patterns: RegExp[];
+}
+
+interface CompiledAllowOnlyRule {
+  rule: RouteAllowOnlySurface;
+  allow: RegExp[];
+}
+
+interface CompiledIsolateRule {
+  rule: IsolateSurface;
+  patterns: RegExp[];
+}
+
 let cfg: EngineConfig | null = null;
 let serviceName = '';
 let service: Service | null = null;
 let inert = false;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let unsubscribeRoute: (() => void) | null = null;
+
+let compiledDomRules: CompiledDomRule[] = [];
+let compiledRewrites: RouteRewriteSurface[] = [];
+let compiledBlocks: CompiledBlockRule[] = [];
+let compiledAllowOnly: CompiledAllowOnlyRule[] = [];
+let compiledIsolate: CompiledIsolateRule[] = [];
+
+function clearCompiledRules(): void {
+  compiledDomRules = [];
+  compiledRewrites = [];
+  compiledBlocks = [];
+  compiledAllowOnly = [];
+  compiledIsolate = [];
+}
+
+function rebuildCompiledRules(): void {
+  clearCompiledRules();
+  if (!service) return;
+  for (const [name, s] of Object.entries(service.surfaces)) {
+    if (!isEnabled(name, s)) continue;
+    switch (s.kind) {
+      case 'dom-remove': {
+        const rule = s as DomRemoveSurface;
+        compiledDomRules.push({
+          id: surfaceId(name),
+          rule,
+          onlyOnRoutes: rule.onlyOnRoutes ? compile(rule.onlyOnRoutes) : null,
+        });
+        break;
+      }
+      case 'route-rewrite':
+        compiledRewrites.push(s as RouteRewriteSurface);
+        break;
+      case 'route-block': {
+        const rule = s as RouteBlockSurface;
+        compiledBlocks.push({ rule, patterns: compile(rule.patterns) });
+        break;
+      }
+      case 'route-allow-only': {
+        const rule = s as RouteAllowOnlySurface;
+        compiledAllowOnly.push({ rule, allow: compile(rule.allow) });
+        break;
+      }
+      case 'isolate': {
+        const rule = s as IsolateSurface;
+        compiledIsolate.push({ rule, patterns: compile(rule.patterns) });
+        break;
+      }
+    }
+  }
+}
 
 function matchesService(svc: Service): boolean {
   for (const pattern of svc.match) {
@@ -198,13 +280,11 @@ function sweepDom(): void {
     return;
   }
   const path = location.pathname + location.search;
+  const parentsToRejustify = new Set<Element>();
 
-  for (const [name, s] of Object.entries(service.surfaces)) {
-    if (s.kind !== 'dom-remove') continue;
-    if (!isEnabled(name, s)) continue;
-    const rule = s as DomRemoveSurface;
-
-    if (rule.onlyOnRoutes && !matchesAny(path, compile(rule.onlyOnRoutes))) continue;
+  for (const entry of compiledDomRules) {
+    const { id, rule, onlyOnRoutes } = entry;
+    if (onlyOnRoutes && !matchesAny(path, onlyOnRoutes)) continue;
 
     let count = 0;
     for (const sel of rule.selectors) {
@@ -219,17 +299,26 @@ function sweepDom(): void {
         count++;
         const parent = n.parentElement;
         if (rule.suppression === 'hide') {
-          (n as HTMLElement).style.setProperty('display', 'none', 'important');
+          const el = n as HTMLElement;
+          if (el.dataset.noscrollHidden !== '1') {
+            el.dataset.noscrollHidden = '1';
+            el.style.setProperty('display', 'none', 'important');
+            if (rule.afterRemove === 'rejustify' && parent) parentsToRejustify.add(parent);
+          }
         } else {
           n.remove();
+          // Removing one nav icon otherwise misaligns the rest and leaves a dead
+          // tap zone where the icon used to be.
+          if (rule.afterRemove === 'rejustify' && parent) parentsToRejustify.add(parent);
         }
-        // Removing one nav icon otherwise misaligns the rest and leaves a dead
-        // tap zone where the icon used to be.
-        if (rule.afterRemove === 'rejustify') rejustify(parent);
       }
     }
-    record(surfaceId(name), rule.probe, count);
-    if (count > 0) send({ type: 'blocked', ruleId: surfaceId(name), count });
+    record(id, rule.probe, count);
+    if (count > 0) send({ type: 'blocked', ruleId: id, count });
+  }
+
+  for (const parent of parentsToRejustify) {
+    rejustify(parent);
   }
 }
 
@@ -256,9 +345,7 @@ function handleRoute(path: string): void {
   if (inert) return;
 
   // 1. rewrites: an address changes to another address
-  for (const [name, s] of Object.entries(service.surfaces)) {
-    if (s.kind !== 'route-rewrite' || !isEnabled(name, s)) continue;
-    const r = s as RouteRewriteSurface;
+  for (const r of compiledRewrites) {
     const next = rewrite(path, r.pattern, r.replacement);
     if (next) {
       send({ type: 'route', path, blocked: true });
@@ -272,36 +359,32 @@ function handleRoute(path: string): void {
   // re-check the path here so a mistake in a future bundle (an over-broad
   // catch-all like DMs-Only, say) can never redirect a user away from a login
   // or security-challenge page.
-  for (const [name, s] of Object.entries(service.surfaces)) {
-    if (s.kind !== 'route-block' || !isEnabled(name, s)) continue;
-    const r = s as RouteBlockSurface;
-    if (isAuthSurface({ hostname: location.hostname, pathname: path.split('?')[0] })) break;
-    if (matchesAny(path, compile(r.patterns))) {
-      send({ type: 'route', path, blocked: true });
-      location.replace(r.redirect);
-      return;
+  const barePath = path.split('?')[0];
+  const routeIsAuth = isAuthSurface({ hostname: location.hostname, pathname: barePath });
+  if (!routeIsAuth) {
+    for (const { rule: r, patterns } of compiledBlocks) {
+      if (matchesAny(path, patterns)) {
+        send({ type: 'route', path, blocked: true });
+        location.replace(r.redirect);
+        return;
+      }
     }
-  }
 
-  // 3. allow-only ("DMs Only" and friends). The auth check above already
-  //    returned, so an auth surface can never reach this loop.
-  for (const [name, s] of Object.entries(service.surfaces)) {
-    if (s.kind !== 'route-allow-only' || !isEnabled(name, s)) continue;
-    const r = s as RouteAllowOnlySurface;
-    if (isAuthSurface({ hostname: location.hostname, pathname: path.split('?')[0] })) break;
-    if (!matchesAny(path, compile(r.allow))) {
-      send({ type: 'route', path, blocked: true });
-      location.replace(r.redirect);
-      return;
+    // 3. allow-only ("DMs Only" and friends). The auth check above already
+    //    returned, so an auth surface can never reach this loop.
+    for (const { rule: r, allow } of compiledAllowOnly) {
+      if (!matchesAny(path, allow)) {
+        send({ type: 'route', path, blocked: true });
+        location.replace(r.redirect);
+        return;
+      }
     }
   }
 
   // 4. isolation: one item plays, nothing advances
   let isolate: IsolateSurface | null = null;
-  for (const [name, s] of Object.entries(service.surfaces)) {
-    if (s.kind !== 'isolate' || !isEnabled(name, s)) continue;
-    const r = s as IsolateSurface;
-    if (matchesAny(path, compile(r.patterns))) {
+  for (const { rule: r, patterns } of compiledIsolate) {
+    if (matchesAny(path, patterns)) {
       isolate = r;
       break;
     }
@@ -324,7 +407,11 @@ function handleRoute(path: string): void {
   // batching then handles every subsequent mutation.
   sweepDom();
   sweepNow();
-  setTimeout(() => flush(isSignedOut()), 2500);
+  if (flushTimer !== null) clearTimeout(flushTimer);
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    flush(isSignedOut());
+  }, 2500);
 }
 
 /* ---------------------------------------------------------------- start */
@@ -342,13 +429,19 @@ export function start(config: EngineConfig): boolean {
   [serviceName, service] = picked;
 
   extendAuthAllowList(service.authAllowList);
+  rebuildCompiledRules();
+
+  if (unsubscribeRoute) {
+    unsubscribeRoute();
+    unsubscribeRoute = null;
+  }
 
   inert = isAuthSurface(location);
   if (inert) {
     // Nothing is injected, nothing is observed, nothing is read. See authguard.ts.
     send({ type: 'auth-surface', active: true });
     installRouteHooks();
-    onRouteChange(handleRoute);
+    unsubscribeRoute = onRouteChange(handleRoute);
     return true;
   }
 
@@ -357,18 +450,38 @@ export function start(config: EngineConfig): boolean {
   registerSweep(sweepDom);
   startObserver();
   installRouteHooks();
-  onRouteChange(handleRoute);
+  unsubscribeRoute = onRouteChange(handleRoute);
 
   handleRoute(location.pathname + location.search);
   send({ type: 'ready', bundleVersion: config.bundle.version, service: serviceName });
   return true;
 }
 
+/** Live-update user settings without tearing down or reloading the WebView. */
+export function updateSettings(nextSettings: Settings): void {
+  if (!cfg || !service) return;
+  cfg = { ...cfg, settings: nextSettings };
+  rebuildCompiledRules();
+  if (inert) return;
+  applyCss();
+  handleRoute(location.pathname + location.search);
+}
+
 export function stop(): void {
+  if (flushTimer !== null) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  if (unsubscribeRoute) {
+    unsubscribeRoute();
+    unsubscribeRoute = null;
+  }
+  uninstallRouteHooks();
   stopObserver();
   disableIsolation();
   removeCss();
   clearSweeps();
+  clearCompiledRules();
   cfg = null;
   service = null;
   serviceName = '';

@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { __internal, start, stop } from '../src/engine.js';
+import { __internal, start, stop, updateSettings } from '../src/engine.js';
 import { snapshot } from '../src/probe.js';
 import type { RuleBundle, Settings } from '../src/types.js';
 
@@ -220,6 +220,20 @@ describe('A page with a password field is a sign-in page', () => {
     __internal.sweepDom();
     expect(__internal.isInert()).toBe(true);
     expect(document.getElementById('noscroll-css')).toBeNull();
+  });
+
+  it('live-applies settings changes via updateSettings without restarting', () => {
+    mount(fixture('instagram-feed.html'), 'https://www.instagram.com/');
+    run(ig, { 'instagram.grayscale': false, 'instagram.feed': false });
+    expect(document.getElementById('noscroll-css')?.textContent).not.toContain('grayscale(1)');
+    expect(document.querySelectorAll('main article').length).toBeGreaterThan(0);
+
+    updateSettings({ 'instagram.grayscale': true, 'instagram.feed': true });
+    expect(document.getElementById('noscroll-css')?.textContent).toContain('grayscale(1)');
+    expect(document.querySelectorAll('main article').length).toBe(0);
+
+    updateSettings({ 'instagram.grayscale': false, 'instagram.feed': false });
+    expect(document.getElementById('noscroll-css')?.textContent).not.toContain('grayscale(1)');
   });
 
   it('a page without a password field is not paused', () => {

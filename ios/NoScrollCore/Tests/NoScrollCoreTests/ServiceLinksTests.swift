@@ -59,4 +59,26 @@ final class ServiceLinksTests: XCTestCase {
         XCTAssertTrue(stays("data:text/html,hi", instagram))
         XCTAssertTrue(stays("blob:https://www.instagram.com/uuid", instagram))
     }
+
+    func testThreadsRedirectorDetection() {
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "https://www.threads.net/@someone")!))
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "https://threads.com/t/123")!))
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "barcelona://open")!))
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "threads://user?username=foo")!))
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "https://l.instagram.com/?u=https%3A%2F%2Fwww.threads.net%2F%40someone&e=123")!))
+        XCTAssertTrue(ServiceLinks.isThreadsRedirector(URL(string: "https://lm.instagram.com/?u=https%3A%2F%2Fthreads.com%2F%40someone")!))
+
+        XCTAssertFalse(ServiceLinks.isThreadsRedirector(URL(string: "https://www.instagram.com/direct/inbox/")!))
+        XCTAssertFalse(ServiceLinks.isThreadsRedirector(URL(string: "https://notthreads.net/")!))
+        XCTAssertFalse(ServiceLinks.isThreadsRedirector(URL(string: "https://example.com/?ref=threads.net")!))
+    }
+
+    func testUnwrapInstagramShim() {
+        let shim = URL(string: "https://l.instagram.com/?u=https%3A%2F%2Fexample.com%2Fpost%3Fa%3D1&e=AT123")!
+        XCTAssertEqual(ServiceLinks.unwrapInstagramShim(shim), URL(string: "https://example.com/post?a=1")!)
+
+        // Non-shim or non-http targets return nil.
+        XCTAssertNil(ServiceLinks.unwrapInstagramShim(URL(string: "https://www.instagram.com/?u=https%3A%2F%2Fexample.com")!))
+        XCTAssertNil(ServiceLinks.unwrapInstagramShim(URL(string: "https://l.instagram.com/?u=javascript%3Aalert(1)")!))
+    }
 }

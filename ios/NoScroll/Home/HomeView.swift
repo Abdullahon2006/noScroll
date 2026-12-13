@@ -9,11 +9,11 @@ import UIKit
 struct HomeView: View {
     @EnvironmentObject private var state: AppState
 
-    @State private var selection: String = AppState.services[0].id
+    @AppStorage("noscroll.lastService") private var selection: String = AppState.services[0].id
     @State private var openService: AppState.Service?
     @State private var openInitialURL: URL?
     @State private var showSettingsFor: AppState.Service?
-    @State private var showWidgetBanner = true
+    @AppStorage("noscroll.hideWidgetBanner") private var hideWidgetBanner = false
     /// The banner was tapped: the widget steps are on screen.
     @State private var showWidgetSteps = false
 
@@ -28,7 +28,7 @@ struct HomeView: View {
         VStack(spacing: 0) {
             titleBar
 
-            if showWidgetBanner {
+            if !hideWidgetBanner {
                 widgetBanner.padding(.horizontal, 18).padding(.top, 4)
             }
 
@@ -60,6 +60,9 @@ struct HomeView: View {
         }
         // A tap or link that arrived while Sign in with publik was on screen is already set.
         .onAppear {
+            if AppState.service(selection) == nil {
+                selection = AppState.services[0].id
+            }
             if let nav = state.pendingNavigation { openNavigation(nav) }
         }
     }
@@ -151,7 +154,7 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .accessibilityHint("Shows the steps to add a widget")
             Button {
-                withAnimation(.snappy) { showWidgetBanner = false }
+                withAnimation(.snappy) { hideWidgetBanner = true }
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .bold))

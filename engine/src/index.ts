@@ -7,9 +7,9 @@
  * manually via window.NoScroll.start().
  */
 
-import { ENGINE_VERSION, start, stop, __internal } from './engine.js';
+import { ENGINE_VERSION, start, stop, updateSettings, __internal } from './engine.js';
 import { snapshot } from './probe.js';
-import type { EngineConfig } from './types.js';
+import type { EngineConfig, Settings } from './types.js';
 
 declare global {
   interface Window {
@@ -18,6 +18,7 @@ declare global {
       version: number;
       start(config: EngineConfig): boolean;
       stop(): void;
+      updateSettings(settings: Settings): void;
       probes(): Array<{ ruleId: string; expected: number; actual: number }>;
       __internal: typeof __internal;
     };
@@ -28,6 +29,7 @@ const api = {
   version: ENGINE_VERSION,
   start,
   stop,
+  updateSettings,
   probes: snapshot,
   __internal,
 };
@@ -38,5 +40,5 @@ if (typeof window !== 'undefined') {
   if (injected) start(injected);
 }
 
-export { start, stop, ENGINE_VERSION };
-export type { EngineConfig };
+export { start, stop, updateSettings, ENGINE_VERSION };
+export type { EngineConfig, Settings };

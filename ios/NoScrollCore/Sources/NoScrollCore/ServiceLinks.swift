@@ -53,4 +53,39 @@ public enum ServiceLinks {
     static func isHost(_ host: String, inDomain domain: String) -> Bool {
         host == domain || host.hasSuffix("." + domain)
     }
+
+    /// True when `url` is a Threads app/web redirector (direct `threads.net` / `threads.com`,
+    /// `barcelona://` / `threads://`, or Instagram's `l.instagram.com/?u=...` link shim pointing
+    /// to Threads). Used to suppress Instagram's Threads redirector buttons and upsells.
+    public static func isThreadsRedirector(_ url: URL) -> Bool {
+        if let scheme = url.scheme?.lowercased(), scheme == "barcelona" || scheme == "threads" {
+            return true
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        if isHost(host, inDomain: "threads.net") || isHost(host, inDomain: "threads.com") {
+            return true
+        }
+        if let unwrapped = unwrapInstagramShim(url), unwrapped != url {
+            return isThreadsRedirector(unwrapped)
+        }
+        return false
+    }
+
+    /// Unwraps Instagram's `l.instagram.com/?u=<encoded>` / `lm.instagram.com/?u=<encoded>`
+    /// external link shim so outbound links open straight in the Safari sheet without loading
+    /// Instagram's intermediate redirect page. Returns `nil` when `url` is not a shim or has no
+    /// valid `http`/`https` destination.
+    public static func unwrapInstagramShim(_ url: URL) -> URL? {
+        guard let host = url.host?.lowercased(),
+              host == "l.instagram.com" || host == "lm.instagram.com",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let rawTarget = components.queryItems?.first(where: { $0.name == "u" })?.value,
+              let target = URL(string: rawTarget),
+              let scheme = target.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let targetHost = target.host?.lowercased(),
+              !targetHost.isEmpty
+        else { return nil }
+        return target
+    }
 }

@@ -81,7 +81,7 @@ export function enableIsolation(opts: IsolateOptions): void {
     if (dy > threshold) {
       stop(e);
       fire();
-    } else if (dy < -threshold && (window.scrollY || document.documentElement.scrollTop) > 0) {
+    } else if (dy < -threshold && (window.scrollY || document.documentElement.scrollTop) > 1) {
       // Swiping down when scrolled down -> intercept and fire onAdvance
       stop(e);
       fire();
@@ -116,6 +116,11 @@ export function enableIsolation(opts: IsolateOptions): void {
   add('wheel', onWheel);
   add('keydown', onKey);
 
+  // Reset residual scroll offset before locking overflow so pull-to-refresh at the top stays enabled.
+  if ((window.scrollY || document.documentElement.scrollTop) > 0 && typeof window.scrollTo === 'function') {
+    window.scrollTo(0, 0);
+  }
+
   // Kill scroll-snap paging, but allow vertical overscroll for pull-to-refresh.
   const style = document.createElement('style');
   style.setAttribute('data-noscroll', 'isolation');
@@ -126,15 +131,38 @@ export function enableIsolation(opts: IsolateOptions): void {
   document.documentElement.appendChild(style);
   teardown.push(() => style.remove());
 
-  // Drop prefetch/preload hints for the next item.
+  // Drop prefetch/preload hints for the next item immediately and on <head> insertions
+  // without polling on a timer.
   const killPrefetch = () => {
     document
       .querySelectorAll('link[rel="prefetch"],link[rel="preload"][as="video"],link[rel="next"]')
       .forEach((n) => n.remove());
   };
   killPrefetch();
-  const iv = setInterval(killPrefetch, 1000);
-  teardown.push(() => clearInterval(iv));
+  if (typeof MutationObserver === 'function') {
+    const headTarget = document.head ?? document.documentElement;
+    if (headTarget) {
+      const prefetchObserver = new MutationObserver((records) => {
+        for (const r of records) {
+          for (const node of r.addedNodes) {
+            if (node.nodeType === 1 && (node as Element).tagName.toUpperCase() === 'LINK') {
+              const el = node as Element;
+              const rel = el.getAttribute('rel');
+              if (
+                rel === 'prefetch' ||
+                rel === 'next' ||
+                (rel === 'preload' && el.getAttribute('as') === 'video')
+              ) {
+                el.remove();
+              }
+            }
+          }
+        }
+      });
+      prefetchObserver.observe(headTarget, { childList: true });
+      teardown.push(() => prefetchObserver.disconnect());
+    }
+  }
 }
 
 export function disableIsolation(): void {

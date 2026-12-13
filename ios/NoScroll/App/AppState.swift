@@ -21,6 +21,7 @@ final class AppState: ObservableObject {
     }
 
     private(set) var engineSource = ""
+    private var surfacesCache: [String: [SurfaceGroup]] = [:]
 
     private let settingsKey = "noscroll.settings"
     private let onboardedKey = "noscroll.onboarded"
@@ -204,6 +205,7 @@ final class AppState: ObservableObject {
     /// Sign out of one service: delete its cookies, storage and cache in this
     /// app's browser on this device. The account at that service stays.
     func signOut(of service: Service) async {
+        WebControllerCache.shared.evict(serviceID: service.id)
         let store = WKWebsiteDataStore(forIdentifier: service.sessionID)
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         // The saved page state (WrappedWebViewController) can hold a signed-in page.
@@ -221,6 +223,7 @@ final class AppState: ObservableObject {
         loadSettings()
         loadEngine()
         loadBundles()
+        rebuildSurfacesCache()
         seedDefaults()
     }
 
@@ -230,19 +233,24 @@ final class AppState: ObservableObject {
     }
 
     /// Materialise each surface's default so onboarding shows real switch
-    /// positions rather than a screen of greyed-out unknowns.
+    /// positions rather than a screen of greyed-out unknowns. Batched into a
+    /// single UserDefaults write instead of persisting per key on launch.
     private func seedDefaults() {
+        var updated = settings
         for service in Self.services {
             guard let svc = bundles[service.id]?.services[service.id] else { continue }
             for (name, surface) in svc.surfaces {
                 let key = "\(service.id).\(name)"
                 if !Self.isOffered(service: service.id, key: name, kind: surface.kind) {
                     // Off, also for people who had turned it on in an older build.
-                    if settings[key] != false { settings[key] = false }
-                } else if surface.label != nil, settings[key] == nil {
-                    settings[key] = surface.defaultEnabled ?? false
+                    if updated[key] != false { updated[key] = false }
+                } else if surface.label != nil, updated[key] == nil {
+                    updated[key] = surface.defaultEnabled ?? false
                 }
             }
+        }
+        if updated != settings {
+            settings = updated
         }
     }
 
@@ -331,21 +339,29 @@ final class AppState: ObservableObject {
     }
 
     func surfaces(for service: String) -> [SurfaceGroup] {
-        guard let svc = bundles[service]?.services[service] else { return [] }
-        var byLabel: [String: (keys: [String], suggested: Bool)] = [:]
-        for (key, surface) in svc.surfaces where Self.isOffered(service: service, key: key, kind: surface.kind) {
-            guard let label = Self.displayLabel(surface.label) else { continue }
-            var entry = byLabel[label] ?? (keys: [], suggested: false)
-            entry.keys.append(key)
-            entry.suggested = entry.suggested || (surface.defaultEnabled ?? false)
-            byLabel[label] = entry
-        }
-        return byLabel
-            .map { SurfaceGroup(label: $0.key, keys: $0.value.keys.sorted(), suggested: $0.value.suggested) }
-            .sorted { lhs, rhs in
-                if lhs.suggested != rhs.suggested { return lhs.suggested && !rhs.suggested }
-                return lhs.label < rhs.label
+        surfacesCache[service] ?? []
+    }
+
+    private func rebuildSurfacesCache() {
+        var cache: [String: [SurfaceGroup]] = [:]
+        for service in Self.services {
+            guard let svc = bundles[service.id]?.services[service.id] else { continue }
+            var byLabel: [String: (keys: [String], suggested: Bool)] = [:]
+            for (key, surface) in svc.surfaces where Self.isOffered(service: service.id, key: key, kind: surface.kind) {
+                guard let label = Self.displayLabel(surface.label) else { continue }
+                var entry = byLabel[label] ?? (keys: [], suggested: false)
+                entry.keys.append(key)
+                entry.suggested = entry.suggested || (surface.defaultEnabled ?? false)
+                byLabel[label] = entry
             }
+            cache[service.id] = byLabel
+                .map { SurfaceGroup(label: $0.key, keys: $0.value.keys.sorted(), suggested: $0.value.suggested) }
+                .sorted { lhs, rhs in
+                    if lhs.suggested != rhs.suggested { return lhs.suggested && !rhs.suggested }
+                    return lhs.label < rhs.label
+                }
+        }
+        surfacesCache = cache
     }
 
     /// The signed rule files name one Instagram switch "Hide Ads & Suggested".

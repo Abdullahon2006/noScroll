@@ -24,6 +24,10 @@ extension AppState {
         let symbol: String
         /// Beta services are wrapped but not yet probe-verified against the live site.
         let isBeta: Bool
+        /// Stable, DISTINCT per-service identifier computed once at init so each service
+        /// keeps its own persistent cookie jar without rehashing on every read.
+        let sessionID: UUID
+
         /// The BETA label. The App Store build shows no "beta" anywhere (App Store guideline 2.2).
         var beta: Bool { isBeta && !appStoreBuild }
 
@@ -31,16 +35,20 @@ extension AppState {
             LinearGradient(colors: [tint, tintDark], startPoint: .topLeading, endPoint: .bottomTrailing)
         }
 
-        /// Stable, DISTINCT per-service identifier so each service keeps its own
-        /// persistent cookie jar and sessions survive a cold launch. "Sign out"
-        /// in Settings deletes the data in this store.
-        ///
-        /// Derived from the service id rather than a hand-maintained table: the
-        /// table listed two services and gave every other one the same UUID, which
-        /// meant six services shared a single cookie jar.
-        var sessionID: UUID {
+        init(id: String, name: String, home: URL, tint: Color, tintDark: Color, symbol: String, isBeta: Bool) {
+            self.id = id
+            self.name = name
+            self.home = home
+            self.tint = tint
+            self.tintDark = tintDark
+            self.symbol = symbol
+            self.isBeta = isBeta
+            self.sessionID = Self.deriveSessionID(from: id)
+        }
+
+        private static func deriveSessionID(from id: String) -> UUID {
             var bytes = [UInt8](repeating: 0, count: 16)
-            for (i, byte) in Array(id.utf8).enumerated() {
+            for (i, byte) in id.utf8.enumerated() {
                 bytes[i % 16] = bytes[i % 16] &+ byte &* UInt8(truncatingIfNeeded: i &+ 1)
             }
             // Stamp RFC-4122 version/variant bits so it is a well-formed UUID.

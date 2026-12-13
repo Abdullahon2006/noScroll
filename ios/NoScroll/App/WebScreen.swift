@@ -11,6 +11,7 @@ struct WebScreen: View {
     @StateObject private var navBridge = WebNavigationBridge()
     @State private var authSurfaceActive = false
     @State private var showPausedInfo = false
+    @State private var showServiceSettings = false
     @State private var isKeyboardVisible = false
 
     var body: some View {
@@ -22,7 +23,6 @@ struct WebScreen: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     if authSurfaceActive { pausedSign }
                 }
-                .navigationTitle(service.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -38,6 +38,32 @@ struct WebScreen: View {
                             .foregroundStyle(Theme.ink)
                         }
                         .accessibilityLabel("Done")
+                        .accessibilityShowsLargeContentViewer()
+                    }
+
+                    ToolbarItem(placement: .principal) {
+                        Button {
+                            navBridge.scrollToTop()
+                        } label: {
+                            Text(service.name)
+                                .font(Theme.body(16, .bold))
+                                .foregroundStyle(Theme.ink)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(service.name)
+                        .accessibilityHint("Scrolls to top")
+                    }
+
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showServiceSettings = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Theme.ink)
+                        }
+                        .disabled(authSurfaceActive)
+                        .accessibilityLabel("\(service.name) blocking settings")
                         .accessibilityShowsLargeContentViewer()
                     }
 
@@ -102,12 +128,16 @@ struct WebScreen: View {
                             Spacer()
 
                             Button {
-                                navBridge.reload()
+                                if navBridge.isLoading {
+                                    navBridge.stopLoading()
+                                } else {
+                                    navBridge.reload()
+                                }
                             } label: {
-                                Image(systemName: "arrow.clockwise")
+                                Image(systemName: navBridge.isLoading ? "xmark" : "arrow.clockwise")
                                     .font(.body.weight(.semibold))
                             }
-                            .accessibilityLabel("Reload page")
+                            .accessibilityLabel(navBridge.isLoading ? "Stop loading" : "Reload page")
                             .accessibilityShowsLargeContentViewer()
                         }
                     }
@@ -117,6 +147,9 @@ struct WebScreen: View {
                     Button("OK", role: .cancel) {}
                 } message: {
                     Text("This is a sign-in page. \(AppState.appName) does not hide, read or change anything on it. Blocking starts again after you sign in.")
+                }
+                .sheet(isPresented: $showServiceSettings) {
+                    ServiceSettingsView(service: service)
                 }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -196,8 +229,8 @@ struct WebViewContainer: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> WrappedWebViewController {
         let session = WebSession(id: service.sessionID, service: service.id, displayName: service.name)
-        return WrappedWebViewController(
-            session: session,
+        return WebControllerCache.shared.controller(
+            for: session,
             startURL: initialURL ?? service.home,
             dataStore: WKWebsiteDataStore(forIdentifier: service.sessionID),
             engineSource: engineSource,
@@ -208,6 +241,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
             // the bridge terminates in the native shell — so this is local
             // logging, not telemetry in the sense docs/PRIVACY.md disclaims.
             telemetry: isDebugBuild,
+            accentColor: UIColor(service.tint),
             navBridge: navBridge,
             onBridge: { message in
                 #if DEBUG
@@ -230,6 +264,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: WrappedWebViewController, context: Context) {
         controller.updateNavBridge(navBridge)
+        controller.applyUpdatedSettings(settings)
     }
 }
 
