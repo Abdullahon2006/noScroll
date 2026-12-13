@@ -33,12 +33,15 @@ public final class WebNavigationBridge: ObservableObject {
 
 /// Retains live `WrappedWebViewController` instances per service across dismiss/reopen
 /// so returning to Instagram or YouTube is instant with scroll position intact.
-/// Automatically evicts offscreen controllers on memory warning and evicts on sign-out.
+/// Bounded LRU cache (max 2 live WebViews) prevents unbounded WebKit RAM growth, and
+/// automatically evicts offscreen controllers on memory warning or sign-out.
 @MainActor
 final class WebControllerCache {
     static let shared = WebControllerCache()
 
+    private let maxCachedControllers = 2
     private var controllers: [String: WrappedWebViewController] = [:]
+    private var accessOrder: [String] = []
     private var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
@@ -69,6 +72,7 @@ final class WebControllerCache {
            existing.parent == nil,
            existing.viewIfLoaded?.window == nil,
            existing.matchesArtifacts(engineSource: engineSource, bundleRaw: bundleRaw) {
+            touch(session.service)
             existing.reattach(
                 navBridge: navBridge,
                 settings: settings,
@@ -97,13 +101,34 @@ final class WebControllerCache {
         if controllers[session.service] == nil || controllers[session.service]?.viewIfLoaded?.window == nil {
             controllers[session.service]?.teardown()
             controllers[session.service] = fresh
+            touch(session.service)
+            evictExcessOffscreen()
         }
         return fresh
     }
 
     func evict(serviceID: String) {
+        accessOrder.removeAll { $0 == serviceID }
         guard let existing = controllers.removeValue(forKey: serviceID) else { return }
         existing.teardown()
+    }
+
+    private func touch(_ serviceID: String) {
+        accessOrder.removeAll { $0 == serviceID }
+        accessOrder.append(serviceID)
+    }
+
+    private func evictExcessOffscreen() {
+        while controllers.count > maxCachedControllers {
+            guard let candidate = accessOrder.first(where: {
+                controllers[$0]?.viewIfLoaded?.window == nil
+            }) else { break }
+            if let vc = controllers.removeValue(forKey: candidate) {
+                vc.saveState()
+                vc.teardown()
+            }
+            accessOrder.removeAll { $0 == candidate }
+        }
     }
 
     private func evictOffscreen() {
@@ -111,6 +136,7 @@ final class WebControllerCache {
             vc.saveState()
             vc.teardown()
             controllers.removeValue(forKey: id)
+            accessOrder.removeAll { $0 == id }
         }
     }
 }
@@ -135,6 +161,13 @@ final class WrappedWebViewController: UIViewController {
     private var webView: WKWebView!
     private var restorationState: Data?
     private var refreshControl: UIRefreshControl?
+    private let refreshFeedback = UIImpactFeedbackGenerator(style: .light)
+    /// Rubber-banded overscroll offset (points) needed to arm pull-to-refresh (~155pt natural thumb drag).
+    /// WKWebView's default UIRefreshControl threshold often requires 500–640pt of finger drag; tracking
+    /// the pan gesture directly gives crisp Safari-like pull-to-refresh responsiveness.
+    private let pullToRefreshThreshold: CGFloat = 76
+    private var armedForRefresh = false
+    private var didTriggerRefreshForCurrentGesture = false
     private var progressView: UIProgressView!
     private var progressObservation: NSKeyValueObservation?
     private var loadingObservation: NSKeyValueObservation?
@@ -157,13 +190,18 @@ final class WrappedWebViewController: UIViewController {
         self.startURL = startURL
         self.engineSource = engineSource
         self.bundleRaw = bundleRaw
-        self.settings = settings
+        self.settings = Self.filterSettings(settings, forService: session.service)
         self.telemetry = telemetry
         self.accentColor = accentColor
         self.navBridge = navBridge
         self.onBridge = onBridge
         super.init(nibName: nil, bundle: nil)
         configure(dataStore: dataStore)
+    }
+
+    private static func filterSettings(_ all: [String: Bool], forService service: String) -> [String: Bool] {
+        let prefix = service + "."
+        return all.filter { $0.key.hasPrefix(prefix) }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) unavailable") }
@@ -391,17 +429,47 @@ final class WrappedWebViewController: UIViewController {
             '[role="menuitem"]:has(svg[aria-label="Threads"])'
         ].join(',');
 
+        // Block JS window.open() popups to Threads outside auth pages.
+        var origOpen = window.open;
+        if (typeof origOpen === 'function') {
+            window.open = function(url) {
+                if (!isAuth() && typeof url === 'string' && /(^barcelona:|^threads:|threads\\.(net|com))/i.test(url)) {
+                    return null;
+                }
+                return origOpen.apply(this, arguments);
+            };
+        }
+
         function removeThreadsNavButtons() {
-            var nodes;
+            var toRemove = [];
             try {
-                nodes = document.querySelectorAll(threadsNavSelector);
-            } catch (e) {
-                return;
-            }
-            if (!nodes.length) return;
+                var direct = document.querySelectorAll(threadsNavSelector);
+                for (var i = 0; i < direct.length; i++) toRemove.push(direct[i]);
+            } catch (e) {}
+
+            // Catch signed-in React buttons/menu items using <svg><title>Threads</title> or exact "Threads" text without an href.
+            try {
+                var titles = document.querySelectorAll('svg title');
+                for (var t = 0; t < titles.length; t++) {
+                    if ((titles[t].textContent || '').trim().toLowerCase() === 'threads') {
+                        var owner = titles[t].closest('a, button, [role="button"], [role="link"], [role="menuitem"]');
+                        if (owner && toRemove.indexOf(owner) === -1) toRemove.push(owner);
+                    }
+                }
+                var navControls = document.querySelectorAll('nav a, nav button, nav [role="button"], header a, header button, header [role="button"], [role="navigation"] a, [role="navigation"] [role="button"], [role="menu"] a, [role="menu"] [role="button"], [role="menuitem"]');
+                for (var c = 0; c < navControls.length; c++) {
+                    var label = (navControls[c].textContent || '').trim().toLowerCase();
+                    if (label === 'threads' || label === 'open threads' || label === 'switch to threads' || label === 'open in threads') {
+                        if (toRemove.indexOf(navControls[c]) === -1) toRemove.push(navControls[c]);
+                    }
+                }
+            } catch (e) {}
+
+            if (!toRemove.length) return;
             var parents = [];
-            for (var i = 0; i < nodes.length; i++) {
-                var node = nodes[i];
+            for (var k = 0; k < toRemove.length; k++) {
+                var node = toRemove[k];
+                if (!node.isConnected) continue;
                 var target = node.closest('[role="menuitem"]') || node;
                 var parent = target.parentElement;
                 target.remove();
@@ -642,13 +710,14 @@ final class WrappedWebViewController: UIViewController {
     /// the currently loaded page (`window.NoScroll.updateSettings`). Reloads only when
     /// a previously-active `dom-remove` rule is turned off so removed elements reappear.
     func applyUpdatedSettings(_ newSettings: [String: Bool]) {
-        guard newSettings != settings else { return }
+        let filtered = Self.filterSettings(newSettings, forService: session.service)
+        guard filtered != settings else { return }
         let oldSettings = settings
-        settings = newSettings
+        settings = filtered
 
         installUserScripts(on: webView.configuration.userContentController)
 
-        let needsReloadForRemovedNodes = didDisableDomRemoveRule(from: oldSettings, to: newSettings)
+        let needsReloadForRemovedNodes = didDisableDomRemoveRule(from: oldSettings, to: filtered)
         if needsReloadForRemovedNodes {
             handleRefresh()
         } else {
@@ -686,6 +755,7 @@ final class WrappedWebViewController: UIViewController {
         forwardObservation = nil
         urlObservation = nil
         NotificationCenter.default.removeObserver(self)
+        webView.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handleScrollPan(_:)))
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -768,7 +838,7 @@ final class WrappedWebViewController: UIViewController {
         }
         navBridge?.goHomeAction = { [weak self] in
             guard let self = self else { return }
-            self.webView.load(URLRequest(url: self.homeURL()))
+            self.handleGoHome()
         }
         navBridge?.scrollToTopAction = { [weak self] in
             self?.scrollToTop()
@@ -802,15 +872,71 @@ final class WrappedWebViewController: UIViewController {
         )
     }
 
+    /// Native-app Home tap behavior: if already on the service home path and scrolled down,
+    /// smoothly scroll back to the top instead of discarding the feed with a full HTTP reload;
+    /// otherwise navigate home (or reload if already at the top of home).
+    private func handleGoHome() {
+        let home = homeURL()
+        let currentPath = webView.url?.path ?? ""
+        let isAtHomeRoute = (webView.url?.host?.lowercased() == home.host?.lowercased()) &&
+                            (currentPath.isEmpty || currentPath == "/" || currentPath == home.path) &&
+                            (webView.url?.query == nil)
+        let scrolledDown = (webView.scrollView.contentOffset.y + webView.scrollView.adjustedContentInset.top) > 20
+        if isAtHomeRoute && scrolledDown {
+            scrollToTop()
+        } else {
+            webView.load(URLRequest(url: home))
+        }
+    }
+
     private func setupRefreshControl() {
         let refresh = UIRefreshControl()
         refresh.addTarget(self, action: #selector(handlePullToRefresh), for: .valueChanged)
         webView.scrollView.refreshControl = refresh
+        webView.scrollView.panGestureRecognizer.addTarget(self, action: #selector(handleScrollPan(_:)))
         self.refreshControl = refresh
     }
 
+    @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
+        guard let refreshControl else { return }
+        let pullDistance = -(webView.scrollView.contentOffset.y + webView.scrollView.adjustedContentInset.top)
+
+        switch gesture.state {
+        case .began:
+            armedForRefresh = false
+            didTriggerRefreshForCurrentGesture = false
+            refreshFeedback.prepare()
+        case .changed:
+            if !refreshControl.isRefreshing && !didTriggerRefreshForCurrentGesture {
+                if pullDistance >= pullToRefreshThreshold && !armedForRefresh {
+                    armedForRefresh = true
+                    refreshFeedback.impactOccurred()
+                } else if pullDistance < pullToRefreshThreshold * 0.5 && armedForRefresh {
+                    armedForRefresh = false
+                }
+            }
+        case .ended:
+            if armedForRefresh && !didTriggerRefreshForCurrentGesture && !refreshControl.isRefreshing &&
+               pullDistance >= pullToRefreshThreshold * 0.7 {
+                didTriggerRefreshForCurrentGesture = true
+                refreshControl.beginRefreshing()
+                handleRefresh()
+            }
+            armedForRefresh = false
+        case .cancelled, .failed:
+            armedForRefresh = false
+        default:
+            break
+        }
+    }
+
     @objc private func handlePullToRefresh() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        guard !didTriggerRefreshForCurrentGesture else { return }
+        didTriggerRefreshForCurrentGesture = true
+        if !armedForRefresh {
+            refreshFeedback.impactOccurred()
+        }
+        armedForRefresh = false
         handleRefresh()
     }
 

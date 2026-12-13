@@ -17,11 +17,15 @@ struct HomeView: View {
     /// The banner was tapped: the widget steps are on screen.
     @State private var showWidgetSteps = false
 
-    init() {
+    private static let configurePageControlOnce: Void = {
         // The page dots under the carousel: ink on paper, so they can be seen (the default dots are
         // white on a light background).
         UIPageControl.appearance().currentPageIndicatorTintColor = UIColor(Theme.ink)
         UIPageControl.appearance().pageIndicatorTintColor = UIColor(Theme.inkSoft).withAlphaComponent(0.7)
+    }()
+
+    init() {
+        _ = Self.configurePageControlOnce
     }
 
     var body: some View {
