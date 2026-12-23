@@ -45,7 +45,9 @@ const STYLE_ID = 'noscroll-css';
 
 interface CompiledDomRule {
   id: string;
+  name: string;
   rule: DomRemoveSurface;
+  selectors: string[];
   onlyOnRoutes: RegExp[] | null;
 }
 
@@ -70,6 +72,7 @@ let service: Service | null = null;
 let inert = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let unsubscribeRoute: (() => void) | null = null;
+let cssBootObserver: MutationObserver | null = null;
 
 let compiledDomRules: CompiledDomRule[] = [];
 let compiledRewrites: RouteRewriteSurface[] = [];
@@ -85,6 +88,21 @@ function clearCompiledRules(): void {
   compiledIsolate = [];
 }
 
+/**
+ * Refine selectors that over-match legitimate single-video / Reel audio links.
+ * Every Instagram Reel displays `<a href="/reels/audio/<id>/" role="link">`;
+ * without excluding `/reels/audio/`, `reels-tray` matches and deletes the
+ * `<section>` / `<article>` holding a Reel's controls or a friend's Reel post.
+ */
+function normalizeDomSelectors(name: string, selectors: string[]): string[] {
+  if (serviceName === 'instagram' && name === 'reels-tray') {
+    return selectors.map((sel) =>
+      sel.replace(/a\[href\^='\/reels\/'\]/g, "a[href^='/reels/']:not([href^='/reels/audio/'])"),
+    );
+  }
+  return selectors;
+}
+
 function rebuildCompiledRules(): void {
   clearCompiledRules();
   if (!service) return;
@@ -95,7 +113,9 @@ function rebuildCompiledRules(): void {
         const rule = s as DomRemoveSurface;
         compiledDomRules.push({
           id: surfaceId(name),
+          name,
           rule,
+          selectors: normalizeDomSelectors(name, rule.selectors),
           onlyOnRoutes: rule.onlyOnRoutes ? compile(rule.onlyOnRoutes) : null,
         });
         break;
@@ -120,6 +140,30 @@ function rebuildCompiledRules(): void {
       }
     }
   }
+}
+
+function isIsolatedRoute(path: string): boolean {
+  return compiledIsolate.some(({ patterns }) => matchesAny(path, patterns));
+}
+
+function isDirectMessageRoute(path: string): boolean {
+  return serviceName === 'instagram' && /^\/direct(\/|\?|$)/i.test(path);
+}
+
+/** Active selectors for a DOM rule on the current route. */
+function effectiveDomSelectors(entry: CompiledDomRule, path: string): string[] {
+  if (entry.onlyOnRoutes && !matchesAny(path, entry.onlyOnRoutes)) return [];
+  if (serviceName === 'instagram') {
+    const isolated = isIsolatedRoute(path);
+    const inDms = isDirectMessageRoute(path);
+    // Feed reels-tray rules must never hide single-item Reels (/reel/<id>/, /p/<id>/) or DMs.
+    if (entry.name === 'reels-tray' && (isolated || inDms)) return [];
+    // Bare `a[href^='/reels'][role='link']` strips shared Reel cards in DMs and audio links on Reels.
+    if (entry.name === 'reels-tab' && (isolated || inDms)) {
+      return entry.selectors.filter((sel) => sel.trim() !== "a[href^='/reels'][role='link']");
+    }
+  }
+  return entry.selectors;
 }
 
 function matchesService(svc: Service): boolean {
@@ -160,15 +204,16 @@ function isEnabled(name: string, s: Surface): boolean {
  * exactly what makes a blocker feel broken. Injected at documentStart, before
  * the app has rendered anything.
  */
-function buildCss(): string {
+function buildCss(path = location.pathname + location.search): string {
   if (!service) return '';
   const chunks: string[] = [];
+  for (const entry of compiledDomRules) {
+    const selectors = effectiveDomSelectors(entry, path);
+    const sel = selectors.join(',\n');
+    if (sel.trim()) chunks.push(`${sel} { display: none !important; }`);
+  }
   for (const [name, s] of Object.entries(service.surfaces)) {
-    if (!isEnabled(name, s)) continue;
-    if (s.kind === 'dom-remove') {
-      const sel = (s as DomRemoveSurface).selectors.join(',\n');
-      if (sel.trim()) chunks.push(`${sel} { display: none !important; }`);
-    } else if (s.kind === 'style') {
+    if (s.kind === 'style' && isEnabled(name, s)) {
       chunks.push((s as StyleSurface).css);
     }
   }
@@ -190,21 +235,24 @@ function whenRootExists(fn: () => void): void {
     fn();
     return;
   }
-  const boot = new MutationObserver(() => {
+  if (cssBootObserver) return;
+  cssBootObserver = new MutationObserver(() => {
     if (!document.documentElement) return;
-    boot.disconnect();
+    cssBootObserver?.disconnect();
+    cssBootObserver = null;
     fn();
   });
-  boot.observe(document, { childList: true, subtree: true });
+  cssBootObserver.observe(document, { childList: true, subtree: true });
 }
 
-function applyCss(): void {
+function applyCss(path = location.pathname + location.search): void {
+  if (!service || inert) return;
   const host = document.head ?? document.documentElement;
   if (!host) {
-    whenRootExists(applyCss);
+    whenRootExists(() => applyCss());
     return;
   }
-  const css = buildCss();
+  const css = buildCss(path);
   let el = document.getElementById(STYLE_ID) as HTMLStyleElement | null;
   if (!el) {
     el = document.createElement('style');
@@ -217,6 +265,8 @@ function applyCss(): void {
 }
 
 function removeCss(): void {
+  cssBootObserver?.disconnect();
+  cssBootObserver = null;
   document.getElementById(STYLE_ID)?.remove();
 }
 
@@ -280,14 +330,16 @@ function sweepDom(): void {
     return;
   }
   const path = location.pathname + location.search;
+  const isolated = isIsolatedRoute(path);
   const parentsToRejustify = new Set<Element>();
 
   for (const entry of compiledDomRules) {
-    const { id, rule, onlyOnRoutes } = entry;
-    if (onlyOnRoutes && !matchesAny(path, onlyOnRoutes)) continue;
+    const { id, rule } = entry;
+    const selectors = effectiveDomSelectors(entry, path);
+    if (selectors.length === 0) continue;
 
     let count = 0;
-    for (const sel of rule.selectors) {
+    for (const sel of selectors) {
       let nodes: NodeListOf<Element>;
       try {
         nodes = document.querySelectorAll(sel);
@@ -296,6 +348,11 @@ function sweepDom(): void {
         continue;
       }
       for (const n of nodes) {
+        // On a single-video isolated route (/reel/<id>/, /p/<id>/), never remove
+        // or hide the video element or its ancestor container.
+        if (isolated && (n.tagName.toUpperCase() === 'VIDEO' || n.querySelector('video') !== null)) {
+          continue;
+        }
         count++;
         const parent = n.parentElement;
         if (rule.suppression === 'hide') {
@@ -354,6 +411,22 @@ function handleRoute(path: string): void {
     }
   }
 
+  // Instagram frequently shares single Reels as plural `/reels/<shortcode>/` (e.g. inside DMs).
+  // Normalize single-reel plural URLs to singular `/reel/<shortcode>/` so they open in the
+  // isolated player instead of being redirected home by `reels-route`, while keeping `/reels/`,
+  // `/reels/audio/...`, and `/reels/video/...` blocked.
+  if (serviceName === 'instagram' && compiledIsolate.length > 0) {
+    const m = /^\/reels\/([^/?#]+)(.*)$/i.exec(path);
+    if (m) {
+      const segment = m[1].toLowerCase();
+      if (segment !== 'audio' && segment !== 'video') {
+        send({ type: 'route', path, blocked: false });
+        location.replace(`/reel/${m[1]}${m[2]}`);
+        return;
+      }
+    }
+  }
+
   // 2. hard blocks.
   // Belt and braces: even though the engine is already inert on auth surfaces,
   // re-check the path here so a mistake in a future bundle (an over-broad
@@ -401,6 +474,9 @@ function handleRoute(path: string): void {
     disableIsolation();
   }
 
+  // Refresh route-scoped CSS (onlyOnRoutes / isolated-route exclusions) on every navigation.
+  applyCss(path);
+
   send({ type: 'route', path, blocked: false });
   // Synchronous first pass: CSS has already hidden the locked surfaces, but the
   // nodes must actually come out before the user can interact with them. rAF
@@ -436,7 +512,7 @@ export function start(config: EngineConfig): boolean {
     unsubscribeRoute = null;
   }
 
-  inert = isAuthSurface(location);
+  inert = isAuthSurface(location) || hasPasswordField();
   if (inert) {
     // Nothing is injected, nothing is observed, nothing is read. See authguard.ts.
     send({ type: 'auth-surface', active: true });

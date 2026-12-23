@@ -42,9 +42,10 @@ class WrappedWebViewClient(
         "accounts.google.com", "appleid.apple.com", "login.microsoftonline.com",
     )
 
-    /** Reel/Short media that the engine is hiding anyway — no point fetching it. */
+    /** Reel/Short feed media that the engine is hiding anyway — no point fetching it.
+     *  Keep singular `/reel/` paths unblocked so shared single Reels from DMs still play. */
     private val blockedMediaPatterns = listOf(
-        Regex("""/reels?/video/"""),
+        Regex("""/reels/video/"""),
         Regex("""googlevideo\.com/videoplayback.*[?&]sq=.*&shorts"""),
     )
 

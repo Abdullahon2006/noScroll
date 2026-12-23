@@ -11,6 +11,7 @@
 export type SweepFn = () => void;
 
 let observer: MutationObserver | null = null;
+let bootObserver: MutationObserver | null = null;
 let scheduled = false;
 let sweeps: SweepFn[] = [];
 
@@ -46,12 +47,14 @@ export function startObserver(root: Node | null = document.documentElement): voi
   // At document-start there is no documentElement yet — observing null throws.
   // Wait for it on `document` itself, which always exists.
   if (!root) {
-    const boot = new MutationObserver(() => {
+    if (bootObserver) return;
+    bootObserver = new MutationObserver(() => {
       if (!document.documentElement) return;
-      boot.disconnect();
+      bootObserver?.disconnect();
+      bootObserver = null;
       startObserver(document.documentElement);
     });
-    boot.observe(document, { childList: true, subtree: true });
+    bootObserver.observe(document, { childList: true, subtree: true });
     return;
   }
   observer = new MutationObserver((records) => {
@@ -72,6 +75,8 @@ export function startObserver(root: Node | null = document.documentElement): voi
 }
 
 export function stopObserver(): void {
+  bootObserver?.disconnect();
+  bootObserver = null;
   observer?.disconnect();
   observer = null;
 }

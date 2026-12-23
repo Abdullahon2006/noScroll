@@ -88,15 +88,22 @@ final class AppState: ObservableObject {
         pendingNavigation?.serviceID
     }
 
-    /// Finds a registered service by matching a domain or host name.
+    /// Finds a registered service by matching a domain or host name (including bare domains and
+    /// alternate subdomains like `instagram.com`, `m.instagram.com`, `www.youtube.com`, `twitter.com`).
     static func service(forHost host: String) -> Service? {
         let h = host.lowercased()
-        if h == "youtu.be" { return service("youtube") }
+        if h == "youtu.be" || h.hasSuffix(".youtu.be") { return service("youtube") }
+        if h == "twitter.com" || h.hasSuffix(".twitter.com") { return service("x") }
         for s in services {
-            if let sHost = s.home.host?.lowercased() {
-                if h == sHost || h.hasSuffix("." + sHost) {
-                    return s
+            guard var base = s.home.host?.lowercased() else { continue }
+            for prefix in ["www.", "m.", "mobile.", "web."] {
+                if base.hasPrefix(prefix) {
+                    base.removeFirst(prefix.count)
+                    break
                 }
+            }
+            if h == base || h.hasSuffix("." + base) {
+                return s
             }
         }
         return nil

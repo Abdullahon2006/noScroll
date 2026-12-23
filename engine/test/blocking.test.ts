@@ -7,7 +7,7 @@
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { __internal, start, stop, updateSettings } from '../src/engine.js';
 import { snapshot } from '../src/probe.js';
 import type { RuleBundle, Settings } from '../src/types.js';
@@ -124,6 +124,84 @@ describe('Instagram', () => {
     const reels = snapshot().find((p) => p.ruleId === 'instagram.reels-tab');
     expect(reels?.expected).toBe(1);
     expect(reels?.actual).toBe(0);
+  });
+
+  it('keeps single-item Reels, their mute buttons, and audio attribution intact on /reel/<id>/', () => {
+    mount(
+      `<main>
+        <section id="reel-player">
+          <video playsinline muted></video>
+          <button id="mute-btn" aria-label="Toggle audio">Unmute</button>
+          <div><a href="/reels/audio/987654321/" role="link">Original audio</a></div>
+        </section>
+      </main>`,
+      'https://www.instagram.com/reel/Cabc123/',
+    );
+    run(ig);
+
+    expect(document.getElementById('reel-player')).not.toBeNull();
+    expect(document.getElementById('mute-btn')).not.toBeNull();
+    const css = document.getElementById('noscroll-css')?.textContent ?? '';
+    expect(css).not.toContain('section:has(div > a[href^=\'/reels/\']');
+  });
+
+  it('keeps a friend’s feed video post that has a /reels/audio/ credit, while still removing Reels trays', () => {
+    mount(
+      `<main>
+        <section id="reels-tray"><div><a href="/reels/123/" role="link">Reels tray</a></div></section>
+        <article id="friend-reel-post">
+          <video playsinline muted></video>
+          <a href="/reels/audio/555/" role="link">Original audio</a>
+        </article>
+      </main>`,
+      'https://www.instagram.com/',
+    );
+    run(ig);
+
+    expect(document.getElementById('reels-tray')).toBeNull();
+    expect(document.getElementById('friend-reel-post')).not.toBeNull();
+  });
+
+  it('respects onlyOnRoutes in CSS so Block Feed does not hide posts on /reel/ or /p/', () => {
+    mount(
+      `<main><article id="single-post"><video muted></video><button id="mute">Unmute</button></article></main>`,
+      'https://www.instagram.com/p/Cxyz789/',
+    );
+    run(ig, { 'instagram.feed': true });
+
+    expect(document.getElementById('single-post')).not.toBeNull();
+    const css = document.getElementById('noscroll-css')?.textContent ?? '';
+    expect(css).not.toContain('main article');
+  });
+
+  it('keeps shared Reel links intact inside DMs (/direct/t/...)', () => {
+    mount(
+      `<nav><a href="/reels/" role="link">Reels</a></nav>
+       <main><div id="dm-msg"><a id="shared-reel" href="/reels/Cabc123/" role="link">Shared Reel</a></div></main>`,
+      'https://www.instagram.com/direct/t/12345/',
+    );
+    run(ig);
+
+    expect(document.querySelector("nav a[href='/reels/']")).toBeNull();
+    expect(document.getElementById('shared-reel')).not.toBeNull();
+  });
+
+  it('normalizes plural /reels/<shortcode>/ to /reel/<shortcode>/ while blocking /reels/ and /reels/audio/', () => {
+    mount('<main></main>', 'https://www.instagram.com/');
+    run(ig);
+
+    const replaceSpy = vi.spyOn(window.location, 'replace').mockImplementation(() => {});
+
+    __internal.handleRoute('/reels/Cabc123/');
+    expect(replaceSpy).toHaveBeenLastCalledWith('/reel/Cabc123/');
+
+    __internal.handleRoute('/reels/');
+    expect(replaceSpy).toHaveBeenLastCalledWith('/');
+
+    __internal.handleRoute('/reels/audio/999/');
+    expect(replaceSpy).toHaveBeenLastCalledWith('/');
+
+    replaceSpy.mockRestore();
   });
 });
 

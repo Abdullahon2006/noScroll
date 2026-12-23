@@ -59,6 +59,7 @@ final class WebControllerCache {
     func controller(
         for session: WebSession,
         startURL: URL,
+        homeURL: URL? = nil,
         dataStore: WKWebsiteDataStore,
         engineSource: String,
         bundleRaw: Data,
@@ -88,6 +89,7 @@ final class WebControllerCache {
         let fresh = WrappedWebViewController(
             session: session,
             startURL: startURL,
+            homeURL: homeURL,
             dataStore: dataStore,
             engineSource: engineSource,
             bundleRaw: bundleRaw,
@@ -150,6 +152,7 @@ final class WrappedWebViewController: UIViewController {
 
     private let session: WebSession
     private let startURL: URL
+    private let serviceHomeURL: URL?
     private let engineSource: String
     private let bundleRaw: Data
     private var settings: [String: Bool]
@@ -178,6 +181,7 @@ final class WrappedWebViewController: UIViewController {
 
     init(session: WebSession,
          startURL: URL,
+         homeURL: URL? = nil,
          dataStore: WKWebsiteDataStore,
          engineSource: String,
          bundleRaw: Data,
@@ -188,6 +192,7 @@ final class WrappedWebViewController: UIViewController {
          onBridge: @escaping (BridgeMessage) -> Void) {
         self.session = session
         self.startURL = startURL
+        self.serviceHomeURL = homeURL
         self.engineSource = engineSource
         self.bundleRaw = bundleRaw
         self.settings = Self.filterSettings(settings, forService: session.service)
@@ -264,6 +269,10 @@ final class WrappedWebViewController: UIViewController {
                                               injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true))
 
+        controller.addUserScript(WKUserScript(source: Self.mediaAudioScript,
+                                              injectionTime: .atDocumentEnd,
+                                              forMainFrameOnly: false))
+
         if session.service == "instagram" {
             controller.addUserScript(WKUserScript(source: Self.instagramCleanupScript,
                                                   injectionTime: .atDocumentEnd,
@@ -317,15 +326,16 @@ final class WrappedWebViewController: UIViewController {
                     -webkit-touch-callout: none !important;
                 }
             `;
-            // Scope Instagram app-banner and Threads redirector hiding strictly to instagram.com
+            // Scope Instagram app-banner and Threads redirector hiding strictly to instagram.com.
+            // Never hide any container holding a <video> or audio/mute controls.
             if (h.indexOf('instagram.com') !== -1) {
                 css += `
-                    div:has(> a[href*="app.adjust.com"]),
-                    div:has(> a[href*="apps.apple.com"]),
-                    div:has(> a[href*="play.google.com"]),
-                    div:has(> a[href^="instagram://"]),
-                    div[role="banner"]:has(a[href*="instagram.com/download"]),
-                    [data-testid="mobile-app-upsell"],
+                    div:has(> a[href*="app.adjust.com"]):not(:has(video)):not(:has(svg[aria-label*="Audio" i])):not(:has(button[aria-label*="Audio" i])):not(:has(button[aria-label*="Mute" i])),
+                    div:has(> a[href*="apps.apple.com"]):not(:has(video)):not(:has(svg[aria-label*="Audio" i])):not(:has(button[aria-label*="Audio" i])):not(:has(button[aria-label*="Mute" i])),
+                    div:has(> a[href*="play.google.com"]):not(:has(video)):not(:has(svg[aria-label*="Audio" i])):not(:has(button[aria-label*="Audio" i])):not(:has(button[aria-label*="Mute" i])),
+                    div:has(> a[href^="instagram://"]):not(:has(video)):not(:has(svg[aria-label*="Audio" i])):not(:has(button[aria-label*="Audio" i])):not(:has(button[aria-label*="Mute" i])),
+                    div[role="banner"]:has(a[href*="instagram.com/download"]):not(:has(video)),
+                    [data-testid="mobile-app-upsell"]:not(:has(video)),
                     header a[href*="app.adjust.com"],
                     nav a[href*="app.adjust.com"],
                     header a[href*="apps.apple.com"],
@@ -398,6 +408,66 @@ final class WrappedWebViewController: UIViewController {
                 return ret;
             };
         }
+    })();
+    """
+
+    /// Ensures unmuted HTML5 video/audio playback activates the playback audio session
+    /// (so sound works even when the iPhone hardware silent switch is on) without
+    /// interrupting background music while silently reading DMs or browsing text.
+    /// Completely inert on auth surfaces and carries no page data over the bridge.
+    private static let mediaAudioScript = """
+    (function() {
+        function isAuth() {
+            if (document.querySelector('input[type="password"]')) return true;
+            var h = (location.hostname || '').toLowerCase();
+            var p = (location.pathname || '').toLowerCase();
+            if (h === 'appleid.apple.com' || h === 'accounts.google.com' || h === 'consent.google.com' ||
+                h === 'accounts.youtube.com' || h === 'login.microsoftonline.com' ||
+                h.endsWith('.accounts.google.com')) return true;
+            return /^\\/(accounts|challenge|oauth|signin|login|emailsignup|recover|two_factor|2fa|verify|dialog\\/oauth|checkpoint|two_step_verification|cookie\\/consent|servicelogin)/i.test(p);
+        }
+
+        var lastActivate = 0;
+        function activatePlaybackAudio() {
+            if (isAuth()) return;
+            try {
+                if ('audioSession' in navigator && navigator.audioSession) {
+                    navigator.audioSession.type = 'playback';
+                }
+            } catch (e) {}
+            var now = Date.now();
+            if (now - lastActivate < 400) return;
+            lastActivate = now;
+            try {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.noscroll) {
+                    window.webkit.messageHandlers.noscroll.postMessage({ type: 'audio-activate' });
+                }
+            } catch (e) {}
+        }
+
+        function onMediaEvent(e) {
+            var el = e.target;
+            if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+            if (!el.muted && el.volume > 0) {
+                activatePlaybackAudio();
+            }
+        }
+
+        function onAudioControlGesture(e) {
+            if (isAuth()) return;
+            var t = e.target;
+            if (!t || typeof t.closest !== 'function') return;
+            if (t.tagName === 'VIDEO' || t.tagName === 'AUDIO' ||
+                t.closest('video, audio, button[aria-label*="Audio" i], button[aria-label*="Mute" i], button[aria-label*="Unmute" i], button[aria-label*="Sound" i], [role="button"][aria-label*="Audio" i], [role="button"][aria-label*="Mute" i], [role="button"][aria-label*="Unmute" i], [role="button"][aria-label*="Sound" i]') ||
+                t.closest('button, [role="button"]')?.querySelector('svg[aria-label*="Audio" i], svg[aria-label*="Mute" i], svg[aria-label*="Sound" i]')) {
+                activatePlaybackAudio();
+            }
+        }
+
+        document.addEventListener('play', onMediaEvent, true);
+        document.addEventListener('volumechange', onMediaEvent, true);
+        document.addEventListener('click', onAudioControlGesture, true);
+        document.addEventListener('touchend', onAudioControlGesture, { capture: true, passive: true });
     })();
     """
 
@@ -1025,10 +1095,17 @@ final class WrappedWebViewController: UIViewController {
 
     /// Video that plays silently unless the ringer is on is an audio-session
     /// problem, not a WebKit one. Setting `.playback` without forcing `setActive(true)`
-    /// upfront lets media play with sound while avoiding interrupting background music
-    /// when silently reading DMs or browsing text.
+    /// upfront avoids interrupting background music while silently reading DMs;
+    /// `activateAudioSession()` then calls `setActive(true)` on demand the moment
+    /// the user unmutes or plays media with sound.
     private func configureAudioSession() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+    }
+
+    fileprivate func activateAudioSession() {
+        let audio = AVAudioSession.sharedInstance()
+        try? audio.setCategory(.playback, mode: .moviePlayback)
+        try? audio.setActive(true)
     }
 
     /// iOS reaps the WebView process under memory pressure. Without restoration,
@@ -1056,9 +1133,10 @@ final class WrappedWebViewController: UIViewController {
         }
     }
 
-    /// Supplied by the caller from the service definition.
+    /// Supplied by the caller from the service definition (preserving paths like TikTok `/following` or LinkedIn `/feed/`).
     private func homeURL() -> URL {
-        URL(string: "\(startURL.scheme ?? "https")://\(startURL.host ?? "www.instagram.com")/") ?? startURL
+        if let serviceHomeURL { return serviceHomeURL }
+        return URL(string: "\(startURL.scheme ?? "https")://\(startURL.host ?? "www.instagram.com")/") ?? startURL
     }
 
     private lazy var decodedBundle: RuleBundle? = {
@@ -1074,7 +1152,9 @@ final class WrappedWebViewController: UIViewController {
 
     /// A link that leaves the service: the in-app Safari sheet shows it. The web view never shows another site.
     private func openOutside(_ url: URL) {
-        guard presentedViewController == nil else { return }
+        guard presentedViewController == nil,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
         let safari = SFSafariViewController(url: url)
         safari.dismissButtonStyle = .close
         present(safari, animated: true)
@@ -1225,9 +1305,13 @@ extension WrappedWebViewController: WKUIDelegate {
                  for navigationAction: WKNavigationAction,
                  windowFeatures: WKWindowFeatures) -> WKWebView? {
         // target=_blank inside a wrapper should navigate in place, not vanish —
-        // except Threads redirectors, which are dropped silently.
+        // except Threads redirectors and non-web app schemes, which are dropped silently.
         if let url = navigationAction.request.url, navigationAction.targetFrame == nil {
             if session.service == "instagram", ServiceLinks.isThreadsRedirector(url) {
+                return nil
+            }
+            guard let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
                 return nil
             }
             if session.service == "instagram",
@@ -1291,6 +1375,8 @@ private final class WeakBridgeHandler: NSObject, WKScriptMessageHandler {
         case "ready":
             owner.deliverBridgeMessage(.ready(bundleVersion: dict["bundleVersion"] as? Int ?? 0,
                                               service: dict["service"] as? String ?? ""))
+        case "audio-activate":
+            owner.activateAudioSession()
         default:
             break
         }

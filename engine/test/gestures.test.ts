@@ -6,17 +6,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { disableIsolation, enableIsolation } from '../src/gestures.js';
 
-function dispatchTouch(type: 'touchstart' | 'touchmove', clientX: number, clientY: number): Event {
+function dispatchTouch(
+  type: 'touchstart' | 'touchmove',
+  clientX: number,
+  clientY: number,
+  target: EventTarget = document,
+): Event {
   const ev = new Event(type, { bubbles: true, cancelable: true }) as Event & {
     touches: Array<{ clientX: number; clientY: number }>;
   };
   ev.touches = [{ clientX, clientY }];
-  document.dispatchEvent(ev);
+  target.dispatchEvent(ev);
   return ev;
 }
 
 afterEach(() => {
   disableIsolation();
+  document.body.innerHTML = '';
   vi.restoreAllMocks();
 });
 
@@ -79,5 +85,58 @@ describe('isolated gesture handling', () => {
 
     await new Promise((r) => setTimeout(r, 0));
     expect(document.head.querySelector('link[rel="prefetch"]')).toBeNull();
+  });
+
+  it('does not clip html/body overflow so video mute controls stay reachable', () => {
+    const onAdvance = vi.fn();
+    enableIsolation({ onAdvance, threshold: 24 });
+
+    const style = document.querySelector('style[data-noscroll="isolation"]');
+    expect(style).not.toBeNull();
+    expect(style!.textContent).toContain('scroll-snap-type: none !important');
+    expect(style!.textContent).not.toContain('overflow: hidden');
+  });
+
+  it('allows interacting with mute/unmute buttons and dialogs without firing onAdvance', () => {
+    const onAdvance = vi.fn();
+    document.body.innerHTML = `
+      <button id="mute-btn" aria-label="Toggle audio">Unmute</button>
+      <div role="dialog"><div id="comment-list">Comments</div></div>
+    `;
+    enableIsolation({ onAdvance, threshold: 24 });
+
+    const muteBtn = document.getElementById('mute-btn')!;
+    dispatchTouch('touchstart', 100, 300, muteBtn);
+    const btnMove = dispatchTouch('touchmove', 100, 200, muteBtn);
+    expect(btnMove.defaultPrevented).toBe(false);
+    expect(onAdvance).not.toHaveBeenCalled();
+
+    const comments = document.getElementById('comment-list')!;
+    dispatchTouch('touchstart', 100, 300, comments);
+    const dlgMove = dispatchTouch('touchmove', 100, 200, comments);
+    expect(dlgMove.defaultPrevented).toBe(false);
+    expect(onAdvance).not.toHaveBeenCalled();
+  });
+
+  it('does not hijack Spacebar or keys inside inputs/video elements', () => {
+    const onAdvance = vi.fn();
+    document.body.innerHTML = `<input id="comment-input" type="text" /><video id="reel-vid"></video>`;
+    enableIsolation({ onAdvance, threshold: 24 });
+
+    const space = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    document.dispatchEvent(space);
+    expect(space.defaultPrevented).toBe(false);
+    expect(onAdvance).not.toHaveBeenCalled();
+
+    const input = document.getElementById('comment-input')!;
+    const jInInput = new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true });
+    input.dispatchEvent(jInInput);
+    expect(jInInput.defaultPrevented).toBe(false);
+    expect(onAdvance).not.toHaveBeenCalled();
+
+    const arrowOnDoc = new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true });
+    document.body.dispatchEvent(arrowOnDoc);
+    expect(arrowOnDoc.defaultPrevented).toBe(true);
+    expect(onAdvance).toHaveBeenCalledTimes(1);
   });
 });

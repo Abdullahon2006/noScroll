@@ -63,6 +63,11 @@ object EngineInjector {
                 view: WebView?,
                 request: android.webkit.WebResourceRequest?,
             ) = wrapped.shouldOverrideUrlLoading(view, request)
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                wrapped.onPageFinished(view, url)
+            }
         }
     }
 

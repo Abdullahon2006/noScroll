@@ -232,6 +232,7 @@ struct WebViewContainer: UIViewControllerRepresentable {
         return WebControllerCache.shared.controller(
             for: session,
             startURL: initialURL ?? service.home,
+            homeURL: service.home,
             dataStore: WKWebsiteDataStore(forIdentifier: service.sessionID),
             engineSource: engineSource,
             bundleRaw: bundleRaw,
