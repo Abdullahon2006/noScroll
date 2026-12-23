@@ -1,0 +1,115 @@
+# NoScroll
+
+> Open-source (AGPL-3.0-or-later) iOS and Android app for using Instagram and YouTube without short-form video (Reels, Shorts, Explore, suggested feeds). One 12.3 KB TypeScript engine (`engine/dist/noscroll.js`), ed25519-signed JSON rule bundles (`rules/*.json`), a native WebView shell on each platform, and an OS-level shield layer.
+
+Repository: https://github.com/Abdullahon2006/noScroll
+Licence: AGPL-3.0-or-later (`LICENSE`)
+Status: pre-release (neither app submitted to stores yet; build from source).
+
+## Agent guardrails (read before running anything)
+
+1. **Ask the user which target they want** before building native apps: **engine only**, **iOS** (requires macOS + Xcode), **Android** (requires JDK 17 + Android SDK 34), or **live probes**.
+2. **Never touch or generate private signing keys** unless the user explicitly asks to rotate keys. The committed public key (`keys/rules-signing.pub.pem`, `keys/rules-signing.pub.raw`) is for verification only; the production private key lives only in GitHub Actions secret `RULES_SIGNING_KEY`.
+3. **Never ask for or use personal Instagram/YouTube credentials.** Logged-out probes need no account; logged-in probes (`PROBE_IG_STATE`) must only use a dedicated test account.
+4. **Never violate the AuthGuard invariant** (`engine/src/authguard.ts`): the engine must stay inert on every auth route and any page containing a password field.
+
+## 1. Check prerequisites
+
+- **All targets (engine + rule verification):**
+  - Node.js 22+
+  - `pnpm` **9**, or **10.5 or newer** (do not use pnpm 10.0–10.4; they ignore `engine/pnpm-workspace.yaml`'s `esbuild` build-script approval and fail with `[ERR_PNPM_IGNORED_BUILDS]`)
+- **iOS target:**
+  - macOS with Xcode installed (Linux Swift cannot run `swift test` in `ios/NoScrollCore` or `tools/verify-canonical.swift` because they import Apple-only `CoreGraphics` and `CryptoKit`)
+  - An Apple ID for Xcode signing (personal free team works for the browser-only build)
+- **Android target:**
+  - JDK 17 (`JAVA_HOME`)
+  - Android SDK 34 (`compileSdk = 34`, `minSdk = 26`, `build-tools;34.0.0`, `platform-tools`)
+  - Optional: `adb` + a connected Android device or emulator to install the APK
+
+Check installed tools first:
+
+```bash
+node --version
+pnpm --version
+```
+
+## 2. Clone, build, and test the engine (all platforms)
+
+```bash
+git clone https://github.com/Abdullahon2006/noScroll.git
+cd noScroll
+
+# Typecheck, run all 68 tests (5 files), and build engine/dist/noscroll.js (12.3 KB)
+cd engine && pnpm install && pnpm typecheck && pnpm test && pnpm build && cd ..
+
+# Copy the built engine + all 8 rule bundles into both native shells
+npm run sync-engine
+# Alternatives: ./tools/sync-engine.sh (POSIX), node tools/sync-engine.mjs (any OS), tools/sync-engine.ps1 (Windows PowerShell)
+```
+
+## 3. Verify signed rule bundles (no private key needed)
+
+```bash
+# Cross-platform: verifies all 8 bundles against keys/rules-signing.pub.pem
+node tools/sign-bundle.mjs verify rules/*.json
+
+# macOS only (imports CryptoKit): asserts Node and Swift canonical bytes match
+swift tools/verify-canonical.swift
+```
+
+Expected result: `OK` for `facebook.json`, `instagram.json`, `linkedin.json`, `reddit.json`, `snapchat.json`, `tiktok.json`, `x.json`, `youtube.json`.
+
+## 4. Build and run iOS (macOS + Xcode only)
+
+```bash
+# Run the 38 host unit tests in NoScrollCore (macOS required)
+cd ios/NoScrollCore && swift test && cd ../..
+
+# Open the Xcode project
+open ios/NoScroll.xcodeproj
+```
+
+Guide the user through Xcode setup:
+1. Select the `NoScroll` target → **Signing & Capabilities** → choose their Apple ID team and adjust bundle ID if needed.
+2. Select a simulator or connected iPhone and press **Run**.
+
+**Important iOS limitations to tell the user up front:**
+- **Screen Time / FamilyControls entitlement is gated by Apple** (`com.apple.developer.family-controls`, see `docs/ENTITLEMENT.md`). It is **off by default** (`NOSCROLL_ENTITLEMENTS` unset) so the project signs with any Apple ID. Without Apple's approval, iOS runs as **browser-only** (wrapper without OS-level shielding of native apps).
+- **Screen Time does not work in the iOS Simulator at all.** Testing the shield requires a physical iPhone *and* Apple's approved entitlement (`xcodebuild -project ios/NoScroll.xcodeproj -scheme NoScroll NOSCROLL_ENTITLEMENTS=NoScroll/NoScroll.entitlements`).
+- By default (`APP_STORE_BUILD = YES` in `ios/Config/App.xcconfig`), iOS shows Instagram, YouTube, TikTok, Facebook, and LinkedIn (no `BETA` badge). Pass `APP_STORE_BUILD=NO` for a developer build showing all 8 services.
+
+## 5. Build and install Android (macOS / Linux / Windows)
+
+```bash
+# Run 29 JVM unit tests and build the debug APK
+cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug && cd ..
+```
+
+Output APK: `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+If a device or emulator is attached (`adb devices`), install it with:
+
+```bash
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+**Important Android notes to tell the user up front:**
+- Android currently provides the Instagram/YouTube WebView wrapper, a service-switcher button, the `AccessibilityService` OS shield (Instagram & YouTube shielded by default), and a **Status** screen to enable accessibility permission. It does **not** yet have iOS's onboarding narrative, three-tab shell, or home-screen widget.
+- Android rule-bundle ed25519 signature verification is not yet implemented (tracked in `README.md` → *What's not done*).
+
+## 6. Optional: run live probes against mobile Instagram & YouTube
+
+No login required for the default suite (uses Playwright **WebKit** with an iPhone 14 profile):
+
+```bash
+cd probe && pnpm install && pnpm exec playwright install --with-deps webkit && pnpm probe
+```
+
+## Key documentation in this repository
+
+- `README.md` — overview, architecture, build commands, and honest list of what is not done
+- `docs/RULES.md` — how to edit or contribute JSON blocking rules (selector policy, probes, workflow)
+- `docs/PRIVACY.md` — device-local sessions, opt-in anonymous rule-health telemetry, optional publik config
+- `docs/ENTITLEMENT.md` — Apple `FamilyControls` entitlement process and Android `BIND_ACCESSIBILITY_SERVICE` policy notes
+- `engine/src/authguard.ts` — non-negotiable login-surface protection invariant
+- `engine/src/bridge.ts` — native bridge privacy boundary
